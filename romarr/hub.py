@@ -1487,9 +1487,9 @@ PLATFORM_SCOPED_PLUGINS: dict[str, frozenset[str]] = {
 
 
 def _plugin_supports_platform(plugin, platform: str | None) -> bool:
-    """Whether `plugin` can return game releases for `platform` when `only` is None."""
-    slug = str(getattr(plugin, "slug", "") or "")
-    if slug in NON_GAME_PLUGINS:
+    """Check a release source's catalogue scope and its manifest when available."""
+    slug = plugin if isinstance(plugin, str) else str(getattr(plugin, "slug", "") or "")
+    if slug in NON_GAME_PLUGINS or slug in BROWSER_ONLY_SEARCH_PLUGINS:
         return False
     if not platform:
         return True
@@ -1570,14 +1570,15 @@ def sync_plugin(plugin, on_progress):
 
 
 def search(query: str, platform: str | None = None, limit: int = 25,
-           timeout: float = 90.0, only: str | tuple[str, ...] | None = None) -> tuple[list[dict], str]:
+           timeout: float = 90.0, only: str | tuple[str, ...] | None = None, *,
+           outcomes: list | None = None) -> tuple[list[dict], str]:
     """Search every enabled ROM Hub plugin, merged.
 
     Returns `(rows, error)`. Rows are plain dicts with the Hub's SearchResult
     fields (source_id, title, platform, size_bytes, url, plugin). `only`
     limits the fan-out to those plugin slugs (one plugin's own search box).
-    `error` is
-    a string when the Hub itself could not be used at all; a single plugin
+    Optional `outcomes` receives per-plugin results without any raw error text.
+    `error` is a string when the Hub itself could not be used at all; a single plugin
     failing is not an error -- the Hub's fan-out already isolates those, and
     "two of three sources answered" is a normal search, not a fault.
     """
@@ -1599,18 +1600,21 @@ def search(query: str, platform: str | None = None, limit: int = 25,
         return [], f"could not read the plugin registry: {exc}"
     if not plugins:
         return [], ""
+    planned = [p.slug for p in plugins]
+    statuses = {}
     # The fetcher gets the same budget as the call. Its own default (30s) is
     # shorter than some sources need -- MiNERVA measured 21-25s per query
     # live, and a ReadTimeout inside the plugin surfaced as a plugin failure
     # rather than as a slow source. One timeout to reason about, not two.
-    try:
-        from .ia_session import archive_transport
-        from .ia_auth import status as ia_status
-    except ImportError:
-        ia = {"configured": False, "external": False, "error": ""}
-        archive_transport = lambda *a, **k: None
-    else:
-        ia = ia_status(HOME)
+    ia = {"configured": False, "error": ""}
+    if "archive-org" in planned:
+        try:
+            from .ia_session import archive_transport
+            from .ia_auth import status as ia_status
+        except ImportError:
+            pass  # Older Hub builds have no authenticated transport.
+        else:
+            ia = ia_status(HOME)
     # ROM Hub shares a fetcher across all plugins in a search fanout.
     # Split only when IA auth is configured, so another plugin cannot use
     # the Archive.org cookies through an otherwise allowed archive.org URL.
@@ -1649,6 +1653,7 @@ def search(query: str, platform: str | None = None, limit: int = 25,
         finally:
             fetcher.close()
         for source in getattr(outcome, "statuses", []):
+            statuses[source.slug] = source
             if source.slug == "archive-org" and not source.ok:
                 auth_error = f"Archive.org search failed: {source.error}"
             elif only is not None and source.slug == only and not source.ok:
@@ -1693,6 +1698,18 @@ def search(query: str, platform: str | None = None, limit: int = 25,
     rows = []
     for plugin_slug, p_rows in by_plugin.items():
         rows.extend(p_rows[:limit])
+    if outcomes is not None:
+        from .indexers import QueryOutcome
+        for slug in planned:
+            source = statuses.get(slug)
+            count = len(by_plugin.get(slug, ()))
+            if source is not None:
+                status = "success" if source.ok else "failed"
+            else:
+                status = "failed" if auth_error else "unknown"
+            outcomes.append(QueryOutcome(f"hub:{slug}", query, status,
+                                         min(count, limit) if status == "success" else None,
+                                         capped=count >= limit or getattr(source, "capped", False)))
     return rows, auth_error
 
 

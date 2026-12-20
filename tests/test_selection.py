@@ -901,3 +901,59 @@ def test_protocol_preference_ranks_eligible_releases_and_falls_back():
     assert best_release(releases, "Super Metroid", platform) is torrent
     assert best_release(releases, "Super Metroid", platform, profile=preference) is usenet
     assert best_release([wrong_game, torrent], "Super Metroid", platform, profile=preference) is torrent
+
+
+@pytest.mark.parametrize("game, title, regions, basis", [
+    ("Example Quest", "Example Quest USA WiiU-GROUP", {"usa"}, "scene"),
+    ("Example Quest", "Example Quest (USA, Japan)", {"usa", "japan"}, "tag"),
+    ("Example Quest", "Example Quest (U)", {"usa"}, "tag"),
+    ("Example Quest", "Example Quest (UE)", {"usa", "europe"}, "tag"),
+    ("Example Quest", "Example Quest (JU)", {"usa", "japan"}, "tag"),
+    ("Example Quest", "Example Quest (En,Fr,De)", set(), "unknown"),
+    ("Example Quest", "Example Quest NTSC", set(), "ambiguous"),
+    ("Example Quest", "Example Quest (NTSC-US)", {"usa"}, "video"),
+    ("Example Quest", "Example Quest (NTSC-U, PAL)", {"usa", "europe"}, "video"),
+    ("Example Quest", "Example Quest NTSC-U / NTSC-J", {"usa", "japan"}, "video"),
+    ("Example Quest", "Example Quest NTSC-US PAL", {"usa", "europe"}, "video"),
+    ("Example Quest", "Example Quest PAL NTSC", set(), "ambiguous"),
+    ("Example Quest", "Example Quest (CA) NTSC WiiU", {"canada"}, "tag"),
+    ("Example Quest", "Example Quest (FR) PAL WiiU", {"france"}, "tag"),
+    ("Chrono Trigger (USA)", "Chrono.Trigger.USA.SNES-GROUP", {"usa"}, "scene"),
+    ("Paladin Quest", "Paladin Quest JPN WiiU", {"japan"}, "scene"),
+    ("Example of Us", "Example.of.Us.EUR.WiiU", {"europe"}, "scene"),
+    ("Example Quest", "Example.Quest.EUR.Wii.U-GROUP", {"europe"}, "scene"),
+    ("Example Quest", "Example Quest Wii U", set(), "unknown"),
+    ("Example Quest", "Example Quest Wii.U", set(), "unknown"),
+    ("Example Quest", "Example Quest Wii_U", set(), "unknown"),
+    ("Super Mario World", "No-Intro Super Mario World SNES", set(), "unknown"),
+    ("Age of Empires II", "Age.of.Empires.II.DE", set(), "unknown"),
+    ("Skyrim", "Skyrim SE", set(), "unknown"),
+    ("Monster Hunter", "Monster.Hunter.World.PS4", set(), "unknown"),
+    ("Example Quest", "Example Quest (World)", {"world"}, "tag"),
+    ("Example Quest", "Example Quest PT-BR WiiU", {"brazil"}, "scene"),
+])
+def test_scene_region_evidence_is_shared_with_scoring(game, title, regions, basis):
+    """Game words, video standards and platform tokens must not invent countries."""
+    from romarr.profiles import ReleaseProfile
+    from romarr.selection import detect_regions, judge, region_evidence
+    evidence = region_evidence(title, game)
+    assert evidence.regions == detect_regions(title, game) == regions
+    assert evidence.basis == basis
+    profile = ReleaseProfile(preferred_regions=sorted(regions))
+    judgement = judge(rel(title, size=2**30, protocol="usenet"), game, resolve("wiiu"), profile=profile)
+    bonuses = {reason.removeprefix("region ") for _, reason in judgement.reasons if reason.startswith("region ")}
+    assert bonuses <= regions
+    if regions and judgement.accepted:
+        assert bonuses
+
+
+def test_rank_scene_regions_without_counting_the_game_name_or_a_serial():
+    """Freeze the country order on the same game and console across upload formats."""
+    from romarr.selection import judge
+    game = "The Last of Us Remastered"
+    titles = [game + tail for tail in (" PS4 JPN", " PS4 EUR", " PS4 USA", " [CUSA00552]")]
+    rows = [rel(t, size=2**30, protocol="usenet") for t in titles]
+    verdicts = [judge(r, game, resolve("ps4")) for r in rows]
+    assert all(v.accepted for v in verdicts)
+    assert not any("region" in text for _, text in verdicts[-1].reasons)
+    assert sorted(range(4), key=lambda i: -verdicts[i].points) == [2, 1, 0, 3]

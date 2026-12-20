@@ -185,7 +185,6 @@ def _complete_edition(lowered: str, wanted: str) -> bool:
                      _edition_words(wanted)) is None
 
 
-@functools.lru_cache(maxsize=4096)
 def release_parts(title: str, wanted: str = "", editions: bool = True) -> frozenset[str]:
     """Which parts of a game a release title says it holds.
 
@@ -199,6 +198,12 @@ def release_parts(title: str, wanted: str = "", editions: bool = True) -> frozen
     such word standing on its own means the release is that extra, not the
     game: "Game Update 1.05" is an update, "Game + Update 1.05" a pack.
     """
+    return _declared_parts(title, wanted, editions) or frozenset(DEFAULT_PARTS)
+
+
+@functools.lru_cache(maxsize=4096)
+def _declared_parts(title: str, wanted: str, editions: bool) -> frozenset[str]:
+    """Read package markers before applying the scorer's default base assumption."""
     lowered = str(title or "").lower()
     markers = [(kind, joined) for _, kind, joined in _markers(lowered, wanted)]
     parts: set[str] = set()
@@ -222,7 +227,7 @@ def release_parts(title: str, wanted: str = "", editions: bool = True) -> frozen
     if (editions and not standalone_extra and (not markers or markers[0][1])
             and _complete_edition(lowered, wanted)):
         parts.update((BASE, DLC))
-    return frozenset(parts or {BASE})
+    return frozenset(parts)
 
 
 def describe_parts(parts) -> str:
@@ -373,24 +378,28 @@ def identify(text: str, platform_slug: str) -> tuple[str, str]:
     its base; `role` is BASE, UPDATE or DLC when the ID itself says so.
     Either is "" when the name carries no such ID.
     """
+    family, roles, multiple = _identify(text, platform_slug)
+    return family, "" if multiple else next(iter(roles), "")
+
+
+def _identify(text: str, platform_slug: str) -> tuple[str, frozenset[str], bool]:
+    """Keep the roles of distinct IDs, even when no single ID can decide the package."""
     text = str(text or "")
     if platform_slug in _PLAYSTATION:
-        return title_id(text), ""
+        return title_id(text), frozenset(), False
     if platform_slug in _SWITCH:
         found = {tid.lower() for tid in _SWITCH_TID_RE.findall(text)}
-        if len(found) != 1:
-            return "", ""
-        tid = found.pop()
-        kind = classify_tid(tid)
-        return base_tid_of(tid), kind if kind in PARTS else ""
+        family = base_tid_of(next(iter(found))) if len(found) == 1 else ""
+        parts = frozenset(classify_tid(tid) for tid in found).intersection(PARTS)
+        return family, parts, len(found) > 1
     roles = _HIGH_WORD_ROLES.get(platform_slug)
     if roles:
         found = {(f"{high[:4]}0000{low}".lower(), roles[high.lower()])
                  for high, low in _HIGH_WORD_TID_RE.findall(text)
                  if high.lower() in roles}
-        if len(found) == 1:
-            return found.pop()
-    return "", ""
+        family = next(iter(found))[0] if len(found) == 1 else ""
+        return family, frozenset(role for _, role in found), len(found) > 1
+    return "", frozenset(), False
 
 
 def names_platform(text: str, platform_slug: str) -> bool:
@@ -407,21 +416,55 @@ def names_platform(text: str, platform_slug: str) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class PackageEvidence:
+    """The scorer's parts and the title evidence behind them, without inspecting files."""
+
+    parts: frozenset[str]
+    words: frozenset[str]
+    id_parts: frozenset[str]
+    multiple_ids: bool
+
+    @property
+    def basis(self) -> str:
+        """Keep a disputed claim separate from an ordinary inferred base game."""
+        if self.words and not self.id_parts <= self.words:
+            return "conflict"
+        if self.multiple_ids and not self.words:
+            return "multiple_ids"
+        if self.id_parts:
+            return "words+id" if self.words else "id"
+        return "words" if self.words else "inferred"
+
+    @property
+    def supported(self) -> frozenset[str]:
+        """A disagreement or unresolved IDs alone do not establish package contents."""
+        if self.basis in ("conflict", "multiple_ids"):
+            return frozenset()
+        return self.parts
+
+
 @functools.lru_cache(maxsize=4096)
-def held_parts(title: str, wanted: str, platform_slug: str) -> frozenset[str]:
-    """Which parts a release holds, trusting an unambiguous title ID first.
+def package_evidence(title: str, wanted: str, platform_slug: str) -> PackageEvidence:
+    """Apply title-ID precedence while retaining the independent word claims.
 
     "Game [0004000E001B4000]" is a 3DS update whatever its words say; a
     combined pack ("Game + Update + DLC") keeps every part its words name.
     """
-    parts = release_parts(title, wanted)
-    by_id = identify(title, platform_slug)[1]
+    words = _declared_parts(title, wanted, True)
+    parts = words or frozenset(DEFAULT_PARTS)
+    _, by_id, multiple = _identify(title, platform_slug)
     # The title ID decides unless the words name a real combined pack. An
     # edition name alone ("Game Complete Edition [0004000E001B4000]") does
     # not: that is still the update its ID says it is.
-    if by_id and len(release_parts(title, wanted, editions=False)) == 1:
-        return frozenset({by_id})
-    return parts
+    if by_id and not multiple and len(release_parts(title, wanted, editions=False)) == 1:
+        parts = by_id
+    return PackageEvidence(parts, words, by_id, multiple)
+
+
+def held_parts(title: str, wanted: str, platform_slug: str) -> frozenset[str]:
+    """Return the package parts used by acquisition and scoring."""
+    return package_evidence(title, wanted, platform_slug).parts
 
 
 _JOIN_RE = re.compile(r"\s*\+\s*|\s+&\s+")

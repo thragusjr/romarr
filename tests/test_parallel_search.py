@@ -295,3 +295,126 @@ def test_mid_search_prowlarr_reload_uses_captured_client_privacy(tmp_path):
     assert new_session.urls == []
     assert old_prowlarr._privacy == {7: True}
     assert new_prowlarr._privacy is None
+
+
+def example_quest_rows(*, bundle_region="USA"):
+    """Return the same 40 distinct targets on both terms, with one off-page bundle."""
+    suffixes = (["(USA) [!] WiiU"] * 26 + [f"({bundle_region}) WiiU + Update v16"]
+                + ["(Europe) WiiU"] * 12 + ["EUR WiiU Update v1.0.0"])
+    return [Release(f"Example Quest {suffix}", 12 * 2**30 + i, 0, (1000,),
+                    f"https://example.invalid/{i}", "usenet", "Example")
+            for i, suffix in enumerate(suffixes)]
+
+
+def european_packs():
+    """Leave US base candidates and European updates, including a v16 bundle."""
+    return [Release(f"Example Quest {suffix}", size, 0, (1000,),
+                    f"https://example.invalid/{i}", "usenet", "Example")
+            for i, (suffix, size) in enumerate([
+                ("USA WiiU-GROUP", 16 * 2**30), ("USA WiiU-GROUP", 27 * 2**20),
+                ("(Europe) WiiU + Update v16", 13 * 2**30),
+                ("EUR WiiU Update v1.0.0", 2**30), ("EUR WiiU Update v2 FIX", 0)])]
+
+
+def test_merge_keeps_targetless_observations_and_individual_members(tmp_path):
+    """Only observations of the same known release and member are duplicates."""
+    from dataclasses import replace
+
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "state.json")})
+    no_target = release("Game", "")
+    member = replace(release("Game", "magnet:?xt=same"), torrent_file_path="one.rom")
+    rows = [no_target, replace(no_target, size=no_target.size + 39), member,
+            replace(member, torrent_file_path="two.rom")]
+    service.prowlarr = SimpleNamespace(search=lambda term: rows if term == "Game" else [replace(member)])
+    service._hub_releases = lambda *a, **kw: []
+    found, outcomes = service._search_releases("Game", resolve("psx"), with_outcomes=True)
+    assert found == rows and found[2] is member
+    assert [(q.term, q.count) for q in outcomes] == [("Game", 4), ("Game " + resolve("psx").name, 1)]
+
+
+def test_prowlarr_category_merge_and_coverage(monkeypatch):
+    """Use GUIDs or targets across categories. A missing target is not an identity."""
+    from romarr.indexers import IndexerBackoff, SEARCH_CATEGORIES
+
+    client = Prowlarr(ProwlarrConfig("http://example.invalid", "unused"))
+    client._privacy = {}
+    main = [{"title": "Game", "guid": "same"}, {"title": "Game", "downloadUrl": "https://one"},
+            {"title": "Game", "size": 10}]
+    other = [*main[:2], {"title": "Game", "size": 49}, {"title": "Game", "downloadUrl": "https://two"}]
+    monkeypatch.setattr(client, "_search_rows",
+                        lambda term, codes, limit: main if codes == SEARCH_CATEGORIES else other)
+    outcomes = []
+    found = client.search("Game", outcomes=outcomes, limit=3)
+    assert [r.size for r in found] == [0, 0, 10, 49, 0]
+    assert [q.category for q in outcomes] == ["games", "other"]
+    assert [q.required for q in outcomes] == [True, False]
+    assert all(q.capped and q.opaque for q in outcomes)
+
+    def fail_other(term, codes, limit):
+        """Simulate a successful primary followed by a rate limit."""
+        if codes == SEARCH_CATEGORIES:
+            return main
+        raise IndexerBackoff(60)
+
+    monkeypatch.setattr(client, "_search_rows", fail_other)
+    outcomes.clear()
+    assert client.search("Game", outcomes=outcomes) == found[:3]
+    assert [q.status for q in outcomes] == ["success", "skipped"]
+
+
+def test_platformless_coverage_is_local_to_the_worker(tmp_path):
+    """Concurrent users get their own term and outcome, with disabled sources absent."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "state.json")})
+    barrier = Barrier(2, timeout=5)
+
+    def search(term):
+        """Hold both requests inside the same source before one fails."""
+        barrier.wait()
+        if term == "One":
+            raise TimeoutError("private failure")
+        return [release(term, "there")]
+
+    service.prowlarr = Prowlarr(ProwlarrConfig("", ""))
+    service.indexers = [SimpleNamespace(name="Direct", search=search)]
+    service._hub_releases = lambda *a, **kw: []
+    service._last_search_timings = ["unrelated"]
+    with ThreadPoolExecutor(2) as pool:
+        first, second = [pool.submit(service._search_releases, term, None, with_outcomes=True)
+                         for term in ("One", "Two")]
+    one, two = first.result(), second.result()
+    assert one[0] == [] and two[0][0].title == "Two"
+    assert [(q.source, q.term, q.status, q.count) for q in one[1] + two[1]] == [
+        ("Direct", "One", "failed", None), ("Direct", "Two", "success", 1)]
+    assert service._last_search_timings == ["unrelated"]
+
+
+def test_direct_coverage_distinguishes_empty_and_unusable_replies(tmp_path):
+    """A valid zero must not make refresh stale just because a qualified term had no hits."""
+    from romarr.indexers import (TorrentPotato, TorrentPotatoConfig, TorrentRss, TorrentRssConfig,
+                                 Torznab, TorznabConfig)
+
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "state.json")})
+    service.prowlarr = Prowlarr(ProwlarrConfig("", ""))
+    service._hub_releases = lambda *a, **kw: []
+    xml = Torznab(TorznabConfig("https://example.invalid", "unused"))
+    feed = TorrentRss(TorrentRssConfig(url="https://example.invalid", name="Feed"))
+    potato = TorrentPotato(TorrentPotatoConfig(url="https://example.invalid", name="Potato"))
+    service.indexers = [xml, feed, potato]
+    xml._get = lambda **kw: "<rss><channel/></rss>"
+    feed._body = lambda: "<rss><channel><item><title>Something else</title><link>target</link></item></channel></rss>"
+    potato._get = lambda **kw: {"results": []}
+    rows, good = service._search_releases("Example Quest", resolve("wiiu"), with_outcomes=True)
+    assert not rows and len(good) == 6 and all(q.status == "success" and q.count == 0 for q in good)
+    xml._get = lambda **kw: "<error code='503'/>"
+    feed._body = lambda: "<broken"
+    potato._get = lambda **kw: {}
+    rows, bad = service._search_releases("Example Quest", None, with_outcomes=True)
+    assert not rows and [(q.status, q.count) for q in bad] == [
+        ("failed", None), ("unknown", None), ("unknown", None)]
+    potato._get = lambda **kw: {"error": "private error", "results": []}
+    rows, failed = service._search_releases("Example Quest", None, with_outcomes=True)
+    assert not rows and failed[-1].status == "failed" and failed[-1].count is None
+    assert "private error" not in str(failed)
+    assert service._search_releases("Example Quest", None) == []

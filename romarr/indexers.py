@@ -44,6 +44,24 @@ SEARCH_CATEGORIES = (1000, 4050)
 # use up each indexer's result limit before the games did.
 OTHER_SEARCH_CATEGORIES = (8000, 4000)
 
+
+@dataclass(frozen=True)
+class QueryOutcome:
+    """One planned query. Aggregate success cannot attest to its individual sources."""
+
+    source: str
+    term: str
+    status: str
+    count: int | None = None
+    category: str = "primary"
+    capped: bool = False
+    opaque: bool = False
+
+    @property
+    def required(self) -> bool:
+        """Only the supplementary Other category is best effort."""
+        return self.category != "other"
+
 # A .torrent metainfo file is small compared with the ROMs it describes. Keep
 # the local proxy bounded so a broken or hostile indexer cannot fill RAM.
 MAX_TORRENT_BYTES = 32 * 1024 * 1024
@@ -398,7 +416,8 @@ class Prowlarr:
             self._privacy = privacy
             return privacy
 
-    def search(self, term: str, *, limit: int = 100) -> list[Release]:
+    def search(self, term: str, *, limit: int = 100,
+               outcomes: list[QueryOutcome] | None = None) -> list[Release]:
         """Search every configured indexer for a game.
 
         Two queries: the game categories, then Other on its own. The second
@@ -413,19 +432,38 @@ class Prowlarr:
         # limits requests per indexer: the Other query then hit the 60s
         # timeout and its results were lost, for little time saved (82s
         # against 93s on a 54-indexer install). In sequence each takes ~30s.
-        rows = self._search_rows(term, SEARCH_CATEGORIES, limit)
-        try:
-            other = self._search_rows(term, OTHER_SEARCH_CATEGORIES, limit)
-        except Exception as err:  # noqa: BLE001 - best effort; never costs the game results
-            log.warning("prowlarr Other-category search failed: %s", err.__class__.__name__)
-            other = []
-        seen = {str(r.get("guid") or r.get("downloadUrl") or r.get("title")) for r in rows}
-        rows += [r for r in other
-                 if str(r.get("guid") or r.get("downloadUrl") or r.get("title")) not in seen]
-        privacy = self._private_ids()
-        return [self._to_release(row, privacy) for row in rows]
+        releases = []
+        seen = set()
+        for category, codes in (("games", SEARCH_CATEGORIES), ("other", OTHER_SEARCH_CATEGORIES)):
+            try:
+                rows = self._search_rows(term, codes, limit)
+                privacy = self._private_ids()
+                batch = [(row.get("guid"), self._to_release(row, privacy)) for row in rows or ()]
+            except Exception as err:  # Other must never cost the primary results.
+                if outcomes is not None:
+                    status = "skipped" if isinstance(err, IndexerBackoff) else "failed"
+                    outcomes.append(QueryOutcome("prowlarr", term, status, category=category, opaque=True))
+                    if category == "games":
+                        outcomes.append(QueryOutcome("prowlarr", term, "skipped", category="other", opaque=True))
+                if category == "games":
+                    raise
+                log.warning("prowlarr Other-category search failed: %s", type(err).__name__)
+                continue
+            if outcomes is not None:
+                outcomes.append(QueryOutcome("prowlarr", term, "success" if rows is not None else "unknown",
+                                             len(batch) if rows is not None else None, category,
+                                             capped=len(batch) >= limit, opaque=True))
+            for guid, release in batch:
+                key = str(guid or release.download_url or "")
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                releases.append(release)
+        return releases
 
-    def _search_rows(self, term: str, categories, limit: int) -> list[dict]:
+    def _search_rows(self, term: str, categories, limit: int) -> list[dict] | None:
+        """Distinguish an unexpected reply from a successful empty category."""
         indexer_ids = list(self._config.indexer_ids) if self._config.indexer_ids else None
         url = self._url("search", query=term, categories=list(categories),
                         indexerIds=indexer_ids, type="search", limit=limit)
@@ -435,7 +473,7 @@ class Prowlarr:
         )
         response.raise_for_status()
         body = response.json()
-        return body if isinstance(body, list) else []
+        return body if isinstance(body, list) else None
 
     def is_prowlarr_download_url(self, url: str) -> bool:
         """Whether a result URL points back to this configured Prowlarr host.
@@ -676,6 +714,24 @@ class Prowlarr:
         return True
 
 
+def _direct_results(name, term, rows, status, limit, outcomes) -> list[Release]:
+    """Keep public list results while recording the driver's interpretation of the reply."""
+    if outcomes is not None:
+        count = len(rows) if status == "success" else None
+        outcomes.append(QueryOutcome(name, term, status, count, capped=len(rows) >= limit))
+    return rows
+
+
+def _feed_results(root, rows) -> tuple[list[Release], str]:
+    """Distinguish an explicit service error, unusable items and a genuine empty feed."""
+    if rows:
+        return rows, "success"
+    tags = {child.tag.rsplit("}", 1)[-1] for child in root.iter()}
+    if "error" in tags:
+        return [], "failed"
+    return [], "success" if "channel" in tags and "item" not in tags else "unknown"
+
+
 @dataclass(frozen=True)
 class TorznabConfig:
     base_url: str
@@ -725,10 +781,13 @@ class Torznab:
         response.raise_for_status()
         return response.text
 
-    def search(self, term: str, *, limit: int = 100) -> list[Release]:
+    def search(self, term: str, *, limit: int = 100,
+               outcomes: list[QueryOutcome] | None = None) -> list[Release]:
+        """Query this indexer, retaining the parse outcome for interested callers."""
         body = self._get(t="search", q=term, limit=limit,
                          cat=",".join(str(c) for c in self._config.categories))
-        return self.parse(body)
+        rows, status = self._parse(body)
+        return _direct_results(self.name, term, rows, status, limit, outcomes)
 
     def caps(self) -> bool:
         """Whether the indexer answers a capabilities query.
@@ -747,20 +806,24 @@ class Torznab:
         actually break it -- a missing size, a bare infohash, several category
         attributes on one item.
         """
+        return self._parse(body)[0]
+
+    def _parse(self, body: str) -> tuple[list[Release], str]:
+        """Keep a malformed response distinct from an empty feed."""
         import xml.etree.ElementTree as ET
 
         try:
             root = ET.fromstring(body)
         except ET.ParseError as err:
             log.warning("%s returned unparseable xml: %s", self._config.name, err)
-            return []
+            return [], "unknown"
 
         out = []
         for item in root.iter():
             if not item.tag.endswith("item"):
                 continue
             out.append(self._item_to_release(item))
-        return [r for r in out if r.title]
+        return _feed_results(root, [r for r in out if r.title])
 
     def _item_to_release(self, item) -> Release:
         def text(tag: str) -> str:
@@ -891,25 +954,33 @@ class TorrentRss:
         self._body()
         return True
 
-    def search(self, term: str, *, limit: int = 100) -> list[Release]:
+    def search(self, term: str, *, limit: int = 100,
+               outcomes: list[QueryOutcome] | None = None) -> list[Release]:
+        """A valid feed with no matching titles is a successful empty query."""
         wanted = [w for w in _normalise_words(term) if len(w) > 2]
+        rows, status = self._parse(self._body())
         out = []
-        for release in self.parse(self._body()):
+        for release in rows:
             haystack = " ".join(_normalise_words(release.title))
             if all(w in haystack for w in wanted):
                 out.append(release)
             if len(out) >= limit:
                 break
-        return out
+        return _direct_results(self.name, term, out, status, limit, outcomes)
 
     def parse(self, body: str) -> list[Release]:
+        """Read the usable feed rows for list-only callers."""
+        return self._parse(body)[0]
+
+    def _parse(self, body: str) -> tuple[list[Release], str]:
+        """Keep an unreadable feed separate from an empty one."""
         import xml.etree.ElementTree as ET
 
         try:
             root = ET.fromstring(body or "")
         except ET.ParseError:
             log.warning("%s returned a feed that is not XML", self.name)
-            return []
+            return [], "unknown"
 
         out = []
         for item in root.iter("item"):
@@ -937,7 +1008,7 @@ class TorrentRss:
                 indexer=self.name, private=True,
                 published=published_iso(item.findtext("pubDate")),
             ))
-        return out
+        return _feed_results(root, out)
 
 
 @dataclass
@@ -985,10 +1056,21 @@ class TorrentPotato:
         self._get(t="search", q="")
         return True
 
-    def search(self, term: str, *, limit: int = 100) -> list[Release]:
-        return self.parse(self._get(t="search", q=term))[:limit]
+    def search(self, term: str, *, limit: int = 100,
+               outcomes: list[QueryOutcome] | None = None) -> list[Release]:
+        """Report an absent results array separately from zero hits."""
+        body = self._get(t="search", q=term)
+        rows = self.parse(body)[:limit]
+        status = "unknown"
+        if isinstance(body, dict):
+            if body.get("error"):
+                status = "failed"
+            elif rows or body.get("results") == []:
+                status = "success"
+        return _direct_results(self.name, term, rows, status, limit, outcomes)
 
     def parse(self, body) -> list[Release]:
+        """Return only usable results to list-only callers."""
         rows = (body or {}).get("results") if isinstance(body, dict) else None
         if not isinstance(rows, list):
             return []

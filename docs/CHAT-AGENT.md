@@ -28,10 +28,11 @@ The agent answers with real data from your server by calling these tools:
 
 | Tool | What it does |
 | --- | --- |
-| `search_releases` | Interactive search across your indexers and enabled ROM Hub plugins, with the scorer's reasons and an id per release. |
-| `explain_release` | Every scorer reason for one release from the last search, including why it was refused. |
-| `explain_search` | Runs the automatic search and reports the pick and the top rejected releases, without grabbing anything. |
-| `grab_release` | Downloads one release from the last search. **Asks you first.** |
+| `search_releases` | Searches enabled sources for a game and optional platform. Returns a numbered list with stable labels. |
+| `refine_releases` | Filters, rescores or changes the list size locally, including previous refusals. |
+| `explain_release` | Explains the evidence and current score or refusal for one label. |
+| `explain_search` | Reuses a matching search and explains the automatic pick and refusals. |
+| `grab_release` | Proposes one exact release for submission. **Asks you first.** |
 | `add_to_wanted` / `add_to_wishlist` | Adds a game to Wanted (optionally searching now) or to the Wishlist. **Asks you first.** |
 | `remove_from_wanted` | Takes a game off Wanted or the Wishlist. **Asks you first.** |
 | `wanted_list`, `queue_status` | The Wanted list, the Wishlist and the live download queue. |
@@ -44,9 +45,27 @@ Each tool call and its result appear in the chat as they happen; expand one to s
 
 Try: "What is missing from my SNES set?", "Find Chrono Trigger for snes", "Why was the beta refused?", "Add EarthBound to my wishlist".
 
+## Following up on a search
+
+The Hub and the floating chat share one active search per user. ROMarr keeps up to 200 ranked results in memory. The numbered list normally shows ten. Ask to show more results to change the list size with `refine_releases` (up to 25, subject to the response size limit). Repeating the search leaves the list unchanged. Counts and groups cover the entire retained set, including rows that didn't fit on screen.
+
+For example, search for a game on Wii U, then ask “Which USA releases include the base game and update together?” The default `all_in_one` filter requires evidence for both parts on one release. The automatic pick may be a base game that starts a staged download. Its ranking is separate from the bundle count. Without a selected platform there is no overall pick.
+
+- Ask for **any requested part** (`any_requested`) to include releases that supply only some of the requested parts. Check the missing parts before choosing.
+- Filters persist across follow-ups. Ask for **any region** to clear the region, or **default parts** to clear the parts override and use the current Wanted or platform settings. Refinement leaves Wanted and the queue unchanged.
+- Ask about a label such as `r27` to see why the scorer accepted or refused it. “The second one” refers to the most recent numbered release list. Explaining one label leaves that order intact.
+
+**Evidence limits.** Titles, source metadata and package IDs are clues. ROMarr has not inspected the files. A base game may be inferred from the absence of markers. Ambiguous regions, conflicting claims, capped or omitted results and failed sources limit what a zero count means. Prowlarr can return results without reporting which indexers answered. Expand the tool details for query coverage, observation time, exact sizes where known and the counts omitted from the list.
+
+**Repeated titles.** ROMarr reuses the active search when the title repeats, even with added region, package or platform markers. An omitted platform keeps the current one. Check the title beside “Reusing” if a marker such as “World” is part of a different game's name. Clearing the conversation lets you start with that full title.
+
+**Freshness.** Send exactly `/refresh` in either web chat to query the sources again with the same filters, without calling the model. A successful refresh replaces the old labels and list, even if every result is refused. If a required query fails, is skipped or has an unknown outcome, the old evidence stays visible and becomes read-only. Try `/refresh` again to get a fresh list. A successful search for a different game or platform, clearing the conversation or restarting ROMarr invalidates previous selections. Saved history alone cannot restore them.
+
 ## Confirmations
 
 Anything that changes your library (grab, add to Wanted or the Wishlist) or removes something (drop from Wanted) stops and shows a **Confirm / Cancel** card. Nothing runs until you press **Confirm**. Typing "yes" does not confirm, and nothing the model writes can confirm on your behalf. A confirmation is single-use, belongs to the user it was shown to, and expires after ten minutes; sending a new message cancels it.
+
+For a release, check the label, title, platform, region, parts, size, protocol, source and observation time on the card. Confirmation submits that release through the usual manual download path. Browse filters do not change the acquisition settings. A failed submission can create monitored Wanted work. If the server is busy before it accepts your choice, the card remains available. Chat never retries or substitutes a release. An acknowledgment means the submission was accepted. Check **Activity → Queue** for progress or an unconfirmed outcome, and check the library for import.
 
 ## Small local models
 

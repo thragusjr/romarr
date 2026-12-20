@@ -300,8 +300,10 @@ ja ko lt lv mk ms nl no pl pt ro ru sk sl sr sv th tr uk vi zh
 """.split())
 
 
-def is_foreign_language_tag(title: str) -> bool:
-    regions = detect_regions(title)
+def is_foreign_language_tag(title: str, regions=None) -> bool:
+    """Check language tags against the regions already identified by the scorer."""
+    if regions is None:
+        regions = detect_regions(title)
     allowed = {"en"}
     if "japan" in regions:
         allowed.add("ja")
@@ -344,34 +346,68 @@ _TOKEN_TO_REGIONS = {
     "jue": {"japan", "usa", "europe"}, "uej": {"usa", "europe", "japan"}, "jeu": {"japan", "europe", "usa"},
 }
 
-def detect_regions(title: str) -> set[str]:
+REGIONS = sorted(set().union(*_TOKEN_TO_REGIONS.values()))
+# Bare two-letter language/edition codes collide with ordinary words and No-Intro.
+# World and America are common title words. Explicit region tags still take all codes.
+_SCENE_REGIONS = {m for m in _TOKEN_TO_REGIONS if len(m) > 2 and m not in ("world", "america")}
+_SCENE_REGIONS.update(("us", "eu", "jp"))
+
+
+@dataclass(frozen=True)
+class RegionEvidence:
+    """Regions supported by the title, distinct from an ambiguous video standard."""
+
+    regions: frozenset[str]
+    basis: str
+
+
+def region_evidence(title: str, wanted: str = "") -> RegionEvidence:
+    """Read explicit tags first, then delimited scene markers outside the game's name."""
     lowered = title.lower()
     detected = set()
-    ambiguous = set()
+    compact = set()
     for tag_content in _TAG_RE.findall(lowered):
-        tokens = [t for t in re.split(r"[,/ ]+", tag_content.strip()) if t]
+        tag = tag_content.strip()
+        tokens = [tag] if tag in _TOKEN_TO_REGIONS else re.split(r"[,/ ]+", tag)
         if not tokens:
             continue
         if all(token in _LANGUAGE_CODES for token in tokens):
             # A standalone compact country code still works as a region when
             # there is no stronger evidence. A list like En,Fr is language.
             if len(tokens) == 1:
-                ambiguous.update(_TOKEN_TO_REGIONS.get(tokens[0], ()))
+                compact.update(_TOKEN_TO_REGIONS.get(tokens[0], ()))
         elif all(token in _TOKEN_TO_REGIONS for token in tokens):
             for token in tokens:
                 detected.update(_TOKEN_TO_REGIONS[token])
-    if not detected:
-        if re.search(r"\bpal\b", lowered):
-            detected.add("europe")
-        if re.search(r"\bntsc-u\b", lowered) or re.search(r"\bntsc-us\b", lowered):
-            detected.add("usa")
-        elif re.search(r"\bntsc-j\b", lowered):
-            detected.add("japan")
-        elif re.search(r"\bntsc\b", lowered):
-            detected.update({"usa", "japan"})
-    if not detected:
-        detected = ambiguous
-    return detected
+    if detected:
+        return RegionEvidence(frozenset(detected), "tag")
+
+    # Never reinterpret a language list, "Disc A", or the U in Wii.U as a country.
+    scene = _TAG_RE.sub(" ", lowered)
+    wanted = _TAG_RE.sub(" ", wanted or "")
+    # The US in NTSC-US belongs with the other video standards below.
+    markers = set(re.sub(r"\bntsc us\b", " ", _normalise_marker(scene)).split()) & _SCENE_REGIONS
+    for marker in markers | {"united states", "pt-br"}:
+        if _mentions_beyond_title(scene, wanted, marker):
+            detected.update(_TOKEN_TO_REGIONS[marker])
+    if detected:
+        return RegionEvidence(frozenset(detected), "scene")
+    if compact:
+        return RegionEvidence(frozenset(compact), "tag")
+    if _mentions_beyond_title(lowered, wanted, "ntsc"):
+        for marker, region in (("ntsc-u", "usa"), ("ntsc-us", "usa"), ("ntsc-j", "japan")):
+            if _mentions_beyond_title(lowered, wanted, marker):
+                detected.add(region)
+        if not detected:
+            return RegionEvidence(frozenset(), "ambiguous")
+    if _mentions_beyond_title(lowered, wanted, "pal"):
+        detected.add("europe")
+    return RegionEvidence(frozenset(detected), "video" if detected else "unknown")
+
+
+def detect_regions(title: str, wanted: str = "") -> set[str]:
+    """Project the same confirmed regions used when scoring a release."""
+    return set(region_evidence(title, wanted).regions)
 
 # "[MULTI5]", "[MULTi8-ENG]", "MULTi10-PLAZA". In every result seen this marks
 # a localised PC or emulator release, never a cartridge dump. `\d*` keeps it
@@ -446,20 +482,6 @@ _REGION_SCORE = (
     (("europe", "(e)", "pal"), 20),
     (("japan", "(j)", "ntsc-j"), 10),
 )
-
-# The same preference as compact GoodTools region codes, which is how much of a
-# real result set is labelled. The ladder above reads only the spelled-out
-# forms and the single-letter ones, so "(UE)" and "(JU)" scored nothing at all
-# for region -- "Super Metroid (JU) [!].smc", an ideal result, was ranked as if
-# it had no region at all. A combined code is worth its best constituent: a
-# (JU) dump runs on a US console, so it is worth what (U) is worth.
-_REGION_CODES = {
-    "u": 40, "us": 40, "ue": 40, "uj": 40, "ju": 40,
-    "jue": 40, "uej": 40, "jeu": 40,
-    "w": 30,
-    "e": 20, "eu": 20, "eur": 20,
-    "j": 10, "jp": 10, "jpn": 10,
-}
 
 
 @dataclass(frozen=True)
@@ -905,6 +927,25 @@ class Judgement:
         return [f"{self.points:+d} no positive platform, region, or seeder score"]
 
 
+@dataclass(frozen=True)
+class ScoredCandidate:
+    """One original observation and the decision made under the current policy."""
+
+    position: int
+    release: Release
+    platform: Platform | None
+    parts: tuple[str, ...] | None
+    judgement: Judgement
+    fallback_rank: int
+
+    def reasons(self) -> list[str]:
+        """Explain deferred protocols alongside the scorer's verdict."""
+        lines = self.judgement.why()
+        if self.judgement.accepted and self.fallback_rank:
+            lines.append("Fallback download protocol")
+        return lines
+
+
 def _scene_spaced(title: str) -> str:
     """A dot- or underscore-separated scene name read with spaces.
 
@@ -1128,7 +1169,7 @@ def judge(release: Release, wanted: str,
         if refusal:
             return Judgement(-350, verdict=refusal)
 
-    detected_regions = detect_regions(release.title)
+    detected_regions = detect_regions(release.title, wanted)
     pref_list = getattr(profile, "preferred_regions", None) or ["usa", "world", "europe", "japan"]
     if profile and getattr(profile, "region_mode", "prefer") == "strict":
         if detected_regions and not any(r in pref_list for r in detected_regions):
@@ -1138,7 +1179,7 @@ def judge(release: Release, wanted: str,
     if profile and hasattr(profile, "region_scores") and profile.region_scores:
         best_score = None
         best_lbl = ""
-        for r in detected_regions:
+        for r in sorted(detected_regions):
             if r in profile.region_scores:
                 sc = profile.region_scores[r]
                 if best_score is None or sc > best_score:
@@ -1156,17 +1197,6 @@ def judge(release: Release, wanted: str,
             best_rank, best_region = matched_ranks[0]
             pts = int(round(40 * (n - best_rank) / n))
             add(pts, f"region {best_region}")
-        elif not detected_regions:
-            region = 0
-            label = ""
-            for markers, value in _REGION_SCORE:
-                if any(m in lowered for m in markers):
-                    region, label = value, markers[0]
-                    break
-            for code, value in _REGION_CODES.items():
-                if value > region and _mentions(lowered, code):
-                    region, label = value, code
-            add(region, f"region {label}" if label else "region")
 
     if _GOOD_DUMP_MARKER in lowered:
         add(_GOOD_DUMP_BONUS, "verified good dump [!]")
@@ -1196,7 +1226,7 @@ def judge(release: Release, wanted: str,
         if is_tag_or_explicit_trans:
             return Judgement(-300, verdict="translation excluded by policy")
 
-    foreign_lang_tag = is_foreign_language_tag(release.title)
+    foreign_lang_tag = is_foreign_language_tag(release.title, detected_regions)
     translated = (
         any(_mentions(lowered, marker) for marker in _NON_ENGLISH_MARKERS)
         or is_tag_or_explicit_trans
@@ -1356,6 +1386,9 @@ def judge(release: Release, wanted: str,
         add(60, f"the source files it under {platform.name}")
         path_confirms_platform = True
 
+    # A console-specific serial is platform evidence even without a filename.
+    # In particular, CUSA is a PS4 serial prefix and says nothing about region.
+    names_id = packaged and names_platform(release.title, platform.slug)
     has_ext = False
     names_plat = False
     names_explicit_name = False
@@ -1379,7 +1412,7 @@ def judge(release: Release, wanted: str,
         elif names_plat:
             add(30, f"names {platform.name}")
         if platform.is_disc and release.protocol != "hub":
-            if not (has_ext or names_plat or path_confirms_platform):
+            if not (has_ext or names_plat or path_confirms_platform or names_id):
                 add(-40, f"no extension, platform name or path for {platform.name}")
 
     # Award the title-match tie-breaker when no platform was constrained, when
@@ -1395,7 +1428,7 @@ def judge(release: Release, wanted: str,
         or has_native_marker
     )
     if packaged and not digital and not (
-            has_platform_evidence or names_platform(release.title, platform.slug)
+            has_platform_evidence or names_id
             or set(PLATFORM_CATEGORIES.get(platform.slug, ())) & set(release.categories)):
         # Package points must never make an unmarked console release usable:
         # the grab needs the platform's name, its extension, a title ID, the
@@ -1609,7 +1642,13 @@ def best_release(releases: list[Release], wanted: str,
                      blocklist=blocklist, parts=parts,
                      preferred_group=preferred_group,
                      dat_entry=dat_entry).points, r) for r in releases]
-    ranked = [(s, r) for s, r in ranked if s > 0]
+    return best_scored(ranked, wanted, platform, profile)
+
+
+def best_scored(scores: list[tuple[int, Release]], wanted: str,
+                platform: Platform | None, profile) -> Release | None:
+    """Apply the automatic pick's tie rules to scores in original source order."""
+    ranked = [(s, r) for s, r in scores if s > 0]
     if not ranked:
         return None
     if getattr(profile, "preferred_protocol", "auto") in ("usenet", "torrent"):

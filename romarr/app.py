@@ -113,7 +113,8 @@ from .downloaders import (
     TorBox, accepts_unverified_torrent, active_torrent_queue_hash, hand_off_with_id, match_queue_item, merge_secrets, pick_client, redact,
 )
 from .indexers import INDEXER_TYPES, build_indexer, indexer_timeout, merge_indexer_secrets, redact_indexer
-from .indexers import Prowlarr, ProwlarrConfig, ProwlarrDownloadError, parse_prowlarr_indexer_ids
+from .indexers import (IndexerBackoff, Prowlarr, ProwlarrConfig, ProwlarrDownloadError,
+                       QueryOutcome, TorrentPotato, TorrentRss, Torznab, parse_prowlarr_indexer_ids)
 from .library import _custom_platform_folder, import_rom, map_remote_path, mapped_download_members, platform_dir
 from .selective_import import selected_import_path
 from .collections import is_translation
@@ -163,7 +164,7 @@ LIST_SECRETS = ("api_key", "openxbl_key", "npsso", "itchio_key",
                 "epic_code", "epic_refresh", "ea_token",
                 "battlenet_cookie", "battlenet_json", "humble_cookie")
 from .scheduler import RetryJobSoon, Scheduler, next_search_due
-from .selection import (Release, best_release, clean_group_name, infer_platform,
+from .selection import (Release, ScoredCandidate, best_release, clean_group_name, infer_platform,
                         judge, protocol_rank, score,
                         collection_content_kind, collection_content_refusal,
                         is_xbox360_add_on, package_class)
@@ -1064,6 +1065,9 @@ class ROMarr:
         # the Search page can grab one without ever being handed a download URL
         # carrying Prowlarr's API key.
         self._candidates: dict[str, dict] = {}
+        # Only chat_agent manages these. A new service cannot inherit chat authority.
+        self._chat_users = {}
+        self._chat_no_native = set()
         self._lock = threading.Lock()
         self._audit_quarantine_lock = threading.Lock()
         self._manual_scan_lock = threading.Lock()
@@ -3958,7 +3962,8 @@ class ROMarr:
                 and pick_client("torrent", self.clients) is not None)
 
     def _hub_releases(self, game: str, platform=None, *,
-                      only: str | tuple[str, ...] | None = None) -> list:
+                      only: str | tuple[str, ...] | None = None,
+                      outcomes: list[QueryOutcome] | None = None) -> list:
         """Turn ROM Hub search rows into releases for the shared grab flow.
 
         Magnet rows from ordinary torrent plugins use the configured torrent
@@ -3978,19 +3983,27 @@ class ROMarr:
                 ready.append("minerva-archive")
             if self._repacks_search_ready(searchable):
                 ready.append("repacks")
+            # Restricting the query to torrent clients is not a user-selected plugin search.
+            ready = [slug for slug in ready if hub._plugin_supports_platform(slug, platform.slug if platform else None)]
             if not ready:
                 return []
             only = ready[0] if len(ready) == 1 else tuple(ready)
         from .selection import Release
         try:
             search_options = {"only": only} if only else {}
+            if outcomes is not None:
+                search_options["outcomes"] = outcomes
             rows, err = hub.search(game, platform=platform.slug if platform else None,
                                    **search_options)
         except Exception as exc:
-            log.warning("rom hub search failed for %r: %s", game, exc)
+            if outcomes is not None:
+                outcomes.append(QueryOutcome("rom-hub", game, "failed", opaque=True))
+            log.warning("rom hub search failed: %s", type(exc).__name__)
             return []
         if err:
-            log.warning("rom hub search warning: %s", err)
+            if outcomes is not None and not outcomes:
+                outcomes.append(QueryOutcome("rom-hub", game, "failed", opaque=True))
+            log.warning("rom hub search returned a warning")
             if not rows:
                 return []
         # Magnet-bearing rows get their plugin's `torrent` capability run
@@ -3999,7 +4012,7 @@ class ROMarr:
         try:
             rows = hub.resolve_torrents(rows)
         except Exception as exc:  # defensive: resolution must never kill a search
-            log.warning("hub torrent resolution failed: %s", exc)
+            log.warning("hub torrent resolution failed: %s", type(exc).__name__)
         out = []
         for row in rows:
             if not row.get("title"):
@@ -4078,9 +4091,17 @@ class ROMarr:
                 info_url=str(row.get("url") or ""),
                 platform_hint=hint,
             ))
+        if outcomes:
+            # A successful catalogue query can still lose files during torrent resolution.
+            # Keep its original count and qualify the affected source alone.
+            from collections import Counter
+            offered = Counter(r.indexer for r in out)
+            for i, query in enumerate(outcomes):
+                if query.status == "success" and query.count and offered[query.source] < query.count:
+                    outcomes[i] = replace(query, status="unknown")
         return out
 
-    def _search_releases(self, game: str, platform) -> list:
+    def _search_releases(self, game: str, platform, *, with_outcomes: bool = False):
         """Find releases for a game, favouring recall over a tidy query.
 
         ``platform`` may be None (a search with no platform chosen): then only
@@ -4103,7 +4124,9 @@ class ROMarr:
         # limited or mid-login is the normal case across a dozen trackers, not
         # an outage worth abandoning the search for.
         prowlarr = self.prowlarr
-        sources: list[tuple[str, object]] = [("prowlarr", prowlarr)]
+        sources: list[tuple[str, object]] = []
+        if not isinstance(prowlarr, Prowlarr) or prowlarr._config.base_url:
+            sources.append(("prowlarr", prowlarr))
         sources += [(getattr(i, "name", "indexer"), i)
                     for i in getattr(self, "indexers", [])]
         timing_lock = threading.Lock()
@@ -4118,10 +4141,12 @@ class ROMarr:
         def search_term(term):
             """Query all captured indexer sources for one search string."""
             releases = []
+            outcomes = []
             with ExitStack() as sessions:
                 for label, source in sources:
                     client = source
                     t0 = time.monotonic()
+                    before = len(outcomes)
                     try:
                         if isinstance(source, Prowlarr) or getattr(source, "_owns_session", False):
                             client = copy(source)
@@ -4129,23 +4154,38 @@ class ROMarr:
                             client._session = sessions.enter_context(requests.Session())
                         if isinstance(client, Prowlarr) and source is prowlarr:
                             client._privacy = privacy
-                        found = list(client.search(term) or [])
+                        if with_outcomes and isinstance(client, (Prowlarr, Torznab, TorrentRss, TorrentPotato)):
+                            found = client.search(term, outcomes=outcomes)
+                        else:
+                            response = client.search(term)
+                            found = list(response or [])
+                            if with_outcomes:
+                                outcomes.append(QueryOutcome(
+                                    label, term, "unknown" if response is None else "success",
+                                    None if response is None else len(found), capped=len(found) >= 100,
+                                    opaque=source is prowlarr))
                         releases.extend(found)
                         record_timing(label, int((time.monotonic() - t0) * 1000), len(found))
                     except Exception as err:
                         record_timing(label, int((time.monotonic() - t0) * 1000), 0)
-                        log.warning("%s search failed for %r: %s", label, term, err)
-            return releases
+                        if with_outcomes and len(outcomes) == before:
+                            status = "skipped" if isinstance(err, IndexerBackoff) else "failed"
+                            outcomes.append(QueryOutcome(label, term, status))
+                        log.warning("indexer search failed: %s", type(err).__name__)
+            return releases, outcomes
 
         def timed_hub():
+            """Collect Hub evidence in this worker only, excluding disabled plugins."""
             t0 = time.monotonic()
+            outcomes = []
             try:
-                found = list(self._hub_releases(game, platform) or [])
+                options = {"outcomes": outcomes} if with_outcomes else {}
+                found = list(self._hub_releases(game, platform, **options) or [])
             except Exception:
                 record_timing("rom-hub", int((time.monotonic() - t0) * 1000), 0)
-                raise
+                return [], [QueryOutcome("rom-hub", game, "failed", opaque=True)]
             record_timing("rom-hub", int((time.monotonic() - t0) * 1000), len(found))
-            return found
+            return found, outcomes
 
         # Enabled ROM Hub plugins are searched alongside the indexers: the
         # same titles, scored by the same rules, grabbable from the same
@@ -4162,19 +4202,26 @@ class ROMarr:
             searches = [pool.submit(search_term, game), hub_search]
             if platform is not None:
                 searches.insert(1, pool.submit(search_term, f"{game} {platform.name}"))
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, str, str]] = set()
         merged = []
+        outcomes = []
         for search in searches:
             try:
-                releases = search.result()
+                releases, observations = search.result()
+                outcomes.extend(observations)
             except Exception as err:
-                log.warning("release search task failed: %r", err)
+                log.warning("release search task failed: %s", type(err).__name__)
+                outcomes.append(QueryOutcome("indexers", game, "failed"))
                 continue
             for release in releases:
-                key = (release.title, release.download_url)
-                if key not in seen:
+                if release.download_url:
+                    key = (release.title, release.download_url, release.torrent_file_path)
+                    if key in seen:
+                        continue
                     seen.add(key)
-                    merged.append(release)
+                merged.append(release)
+        if with_outcomes:
+            return merged, tuple(outcomes)
         self._last_search_timings = sorted(by_source.values(), key=lambda x: -x["ms"])
         return merged
 
@@ -4709,6 +4756,28 @@ class ROMarr:
     # handle for a button the user is looking at, not a cache.
     CANDIDATE_SEARCHES = 8
 
+    def score_candidates(self, releases, game: str, platform: Platform | None,
+                         parts=None) -> list[ScoredCandidate]:
+        """Rank observations locally with one current policy lookup per platform."""
+        policies = {}
+        judged = []
+        for position, release in enumerate(releases):
+            inferred = platform or infer_platform(release)
+            slug = inferred.slug if inferred else ""
+            if slug not in policies:
+                policies[slug] = (self.profile_for(inferred), self._request_parts(game, inferred, parts),
+                                  self._preferred_group(game, inferred), self._dat_entry_for(inferred))
+            profile, asked, group, dat_entry = policies[slug]
+            verdict = judge(release, game, inferred, profile=profile, blocklist=self.blocklist,
+                            parts=asked, preferred_group=group, dat_entry=dat_entry)
+            judged.append(ScoredCandidate(position, release, inferred, asked, verdict,
+                                          protocol_rank(release, profile)))
+        want_kind = release_classifier.wanted_kind(game)
+        judged.sort(key=lambda row: (not row.judgement.accepted, row.fallback_rank, -row.judgement.points,
+                                     release_classifier.tie_rank(row.release.title, want_kind),
+                                     row.release.size))
+        return judged
+
     def candidates(self, game: str, platform_name: str = "") -> dict:
         """Every release found, scored, with the reasoning shown.
 
@@ -4748,33 +4817,14 @@ class ROMarr:
                     "items": []}
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
 
-        judged = []
-        parts_for = {}   # one Wanted lookup per platform, not per release
-        group_for = {}
-        for r in releases:
-            inferred = platform or infer_platform(r)
-            plat_prof = self.profile_for(inferred)
-            slug = inferred.slug if inferred is not None else ""
-            if slug not in parts_for:
-                parts_for[slug] = self._request_parts(game, inferred)
-                group_for[slug] = self._preferred_group(game, inferred)
-            judged.append((judge(r, game, inferred,
-                                 profile=plat_prof, blocklist=self.blocklist,
-                                 parts=parts_for[slug],
-                                 preferred_group=group_for[slug],
-                                 dat_entry=self._dat_entry_for(inferred)), r,
-                           protocol_rank(r, plat_prof)))
-        want_kind = release_classifier.wanted_kind(game)
-        judged.sort(key=lambda row: (not row[0].accepted, row[2], -row[0].points,
-                                     release_classifier.tie_rank(row[1].title, want_kind),
-                                     row[1].size))
+        judged = self.score_candidates(releases, game, platform)
 
         key = f"{game}|{platform.slug if platform else ''}"
         held = {}
         items = []
-        for n, (verdict, r, fallback_rank) in enumerate(judged):
+        for n, row in enumerate(judged):
+            verdict, r, inferred = row.judgement, row.release, row.platform
             rid = f"{abs(hash((key, r.title, r.size, r.indexer))):x}{n:02d}"
-            inferred = platform or infer_platform(r)
             plat_slug = inferred.slug if inferred is not None else ""
             held[rid] = (r, game, plat_slug)
             items.append({
@@ -4798,8 +4848,7 @@ class ROMarr:
                 "kind": release_classifier.classify(r.title),
                 "score": verdict.points,
                 "accepted": verdict.accepted,
-                "reasons": verdict.why() + (["Fallback download protocol"]
-                                             if verdict.accepted and fallback_rank else []),
+                "reasons": row.reasons(),
                 "grabbable": bool(r.download_url) and not collection_content_refusal(r),
                 "grab_refusal": collection_content_refusal(r),
             })
@@ -17036,6 +17085,7 @@ def make_handler(service: ROMarr):
                 return self._json(400, {"error": "message is required"})
             return self._chat_stream(chat_agent.chat(
                 service, self._chat_identity(), body["message"],
+                web_refresh=body["message"] == "/refresh",
                 track_turn=body.get("track_turn") is True))
 
         def _upload(self, action: str, query: dict):

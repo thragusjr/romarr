@@ -791,3 +791,25 @@ def test_a_playstation_serial_is_evidence_for_its_own_console_only(slug, accepte
     release = Release("The Last of Us Remastered [CUSA00552]", 0, 0, (1000,), "https://nzb.example/get/1", "usenet")
     verdict = judge(release, GAME, resolve(slug))
     assert verdict.accepted is accepted, verdict.why()
+
+
+def test_package_evidence_keeps_claims_separate_from_acquisition_policy():
+    """A conflicting role or two IDs must never be combined into a bundle."""
+    from romarr.game_packages import held_parts, package_evidence
+    base, update = "[0005000012345678]", "[0005000E12345678]"
+    for suffix, basis, held, supported in (
+        ("", "inferred", {"base"}, {"base"}),
+        (update, "id", {"update"}, {"update"}),
+        ("Base Game " + update, "conflict", {"update"}, set()),
+        ("Update v16 " + base, "conflict", {"base"}, set()),
+        (base + update, "multiple_ids", {"base"}, set()),
+        ("+ Update v16 " + update, "words+id", {"base", "update"}, {"base", "update"}),
+        ("+ Update v16 " + base + update, "words+id", {"base", "update"}, {"base", "update"}),
+        ("+ Update v16 [0005000C12345678]", "conflict", {"base", "update"}, set()),
+        ("+ Update v16 [0005000C12345678][0005000C87654321]", "conflict", {"base", "update"}, set()),
+    ):
+        title = "Patch Quest " + suffix
+        evidence = package_evidence(title, "Patch Quest", "wiiu")
+        assert evidence.basis == basis
+        assert held_parts(title, "Patch Quest", "wiiu") == evidence.parts == held
+        assert evidence.supported == supported

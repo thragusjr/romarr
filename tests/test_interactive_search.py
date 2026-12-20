@@ -201,3 +201,30 @@ def test_the_search_page_is_reachable_in_the_ui():
     assert 'data-page="search"' in html
     assert "RENDER.search" in html
     assert "/api/v1/release" in html
+
+
+def test_same_scoring_records_feed_interactive_search_and_local_rescoring(tmp_path):
+    """Retain the private release, including a refused update, outside the UI cache."""
+    from romarr.selection import best_scored, best_release
+    service = svc(tmp_path)
+    platform = resolve("wiiu")
+    rows = [rel("Example Quest (USA) WiiU" + suffix, size=12 * 2**30 + i,
+                protocol="usenet", url=f"https://example.invalid/{i}") for i, suffix in
+            enumerate(("", " Update v16", " + Update v16", ""))]
+    service.prowlarr = FakeProwlarr(rows)
+    service._hub_releases = lambda *args: []
+    result = service.candidates("Example Quest", "wiiu")
+    ranked = service.score_candidates(rows, "Example Quest", platform)
+    assert [(i["title"], i["score"], i["reasons"]) for i in result["items"]] == [
+        (c.release.title, c.judgement.points, c.reasons()) for c in ranked]
+    assert all(c.release is rows[c.position] for c in ranked)
+    assert ranked[-1].release is rows[1] and not ranked[-1].judgement.accepted
+    for preference in ("auto", "smaller", "larger", "none"):
+        service.store.settings["size_preference"] = preference
+        profile = service.profile_for(platform)
+        scored = service.score_candidates(rows, "Example Quest", platform, ["update"])
+        assert scored[0].release is rows[1] and scored[0].judgement.accepted
+        points = [(c.judgement.points, c.release) for c in sorted(scored, key=lambda c: c.position)]
+        assert best_scored(points, "Example Quest", platform, profile) is best_release(
+            rows, "Example Quest", platform, profile=profile, parts=["update"])
+    assert len(service._candidates) == 1

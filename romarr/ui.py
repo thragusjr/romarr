@@ -7791,11 +7791,61 @@ function chatSync(busy,source,version){
 }
 const chatCurrent=v=>activePage==='assistant'&&pageVersion===v;
 const chatJson=s=>{try{return JSON.stringify(JSON.parse(s),null,2);}catch(_){return String(s||'');}};
+function chatReleaseList(name,result){
+  if(!result||!['search_releases','refine_releases','explain_search'].includes(name)) return '';
+  let data; try{data=JSON.parse(result);}catch(_){return '';}
+  if(!data?.search_id) return '';
+  if(data.reused) return '<div class="help">Reusing '+esc(data.game)
+    +(data.platform?' ('+esc(data.platform)+')':'')+' · '+esc(data.evidence)+' evidence</div>';
+  const counts=esc(data.eligible)+' eligible · '+esc(data.matched)+(data.matched===1?' match':' matches')
+    +' · '+esc(data.retained)+' retained';
+  const head='<div class="help">'+counts+' · '+esc(data.evidence)+' evidence</div>';
+  if(data.error) return head+'<div class="help">'+esc(data.error)+'</div>';
+  if(!data.view_id||!Array.isArray(data.releases)||!data.releases.length) return head;
+  const items=data.releases.map(r=>{
+    const region=r.regions?.join(', ')||r.region_basis;
+    const parts=r.parts?.length?r.parts.join(' + ')+(r.parts_basis==='words'?'':' ('+r.parts_basis+')'):'';
+    const size=r.size_bytes?fmtBytes(r.size_bytes):'Size unknown';
+    const facts=[r.platform,region,parts,size,r.protocol,r.source,!r.accepted?'Refused':'',
+                 !r.grabbable?'Unavailable':''].filter(Boolean);
+    return '<li><code>'+esc(r.label)+'</code> '+esc(r.title)+'<div class="help" title="'
+      +esc(r.size_bytes?r.size_bytes+' bytes':'')+'">'+esc(facts.join(' · '))+'</div></li>';
+  });
+  return head+'<ol class="chat-releases" data-view-id="'+esc(data.view_id)+'">'+items.join('')+'</ol>'
+    +(data.omitted?'<div class="help">'+esc(data.omitted)+(data.omitted===1?' more match':' more matches')+' omitted</div>':'');
+}
+// Associate results within their assistant batch even when the provider reuses an ID.
+function chatHistoryTools(messages){
+  const results=new Map(), open=new Map();
+  for(const m of messages){
+    if(m.role==='assistant'){
+      open.clear();
+      for(const call of m.tool_calls||[]) open.set(call.id,call);
+    }else if(m.role==='tool'&&open.has(m.tool_call_id)){
+      results.set(open.get(m.tool_call_id),m);
+    }
+  }
+  return call=>{
+    const result=results.get(call);
+    return chatToolHtml(call.name,call.arguments,result?.content,result&&!chatToolFailed(result.content));
+  };
+}
+function chatToolEvent(ev,tools,append){
+  if(ev.type==='tool_call'){
+    tools.set(ev.id,{node:append(chatToolHtml(ev.name,ev.arguments)),args:ev.arguments});
+  }else{
+    const tool=tools.get(ev.id);
+    if(tool?.node) tool.node.innerHTML=chatToolHtml(ev.name,tool.args,ev.result,ev.ok&&!chatToolFailed(ev.result));
+  }
+}
+function chatBusyCard(ev,tools,card){
+  if(card&&!tools.size&&ev.code==='busy') card.querySelectorAll('button').forEach(b=>b.disabled=false);
+}
 function chatToolHtml(name,args,result,ok){
   const state=result===undefined?'running…':(ok?'done':'failed');
   return `<details class="chat-tool"><summary><code>${esc(name)}</code> <span class="pill">${esc(state)}</span></summary>`
     +`<div class="help">Arguments</div><pre class="chat-pre">${esc(JSON.stringify(args||{},null,2))}</pre>`
-    +(result===undefined?'':`<div class="help">Result</div><pre class="chat-pre">${esc(chatJson(result))}</pre>`)+`</details>`;
+    +(result===undefined?'':`<div class="help">Result</div><pre class="chat-pre">${esc(chatJson(result))}</pre>`)+`</details>`+chatReleaseList(name,result);
 }
 function chatAppend(html,cls){
   const log=$('#chat-log'); if(!log) return null;
@@ -7807,8 +7857,8 @@ function chatConfirmCard(ev,version){
     +`<div class="row" style="margin-top:8px;gap:8px"><button class="btn" data-chat-ok>Confirm</button>`
     +`<button class="btn ghost" data-chat-no>Cancel</button></div></div>`,'chat-confirm');
   if(!card) return;
-  const answer=approve=>{card.querySelectorAll('button').forEach(b=>b.disabled=true);
-    chatSend('/api/v1/chat/confirm',{id:ev.id,approve},version);};
+  const answer=approve=>{if(CHAT_BUSY) return;card.querySelectorAll('button').forEach(b=>b.disabled=true);
+    chatSend('/api/v1/chat/confirm',{id:ev.id,approve},version,null,card);};
   card.querySelector('[data-chat-ok]').onclick=()=>answer(true);
   card.querySelector('[data-chat-no]').onclick=()=>answer(false);
 }
@@ -7864,8 +7914,7 @@ function chatRenderHistory(messages,pending,version,preserveErrors=false){
     });
   }
   log.innerHTML='';
-  const results={};
-  messages.forEach(m=>{if(m.role==='tool')results[m.tool_call_id]=m;});
+  const toolHtml=chatHistoryTools(messages);
   messages.forEach(m=>{
     if(m.role==='user'){
       const row=chatAppend(esc(m.content),'chat-user');
@@ -7876,8 +7925,7 @@ function chatRenderHistory(messages,pending,version,preserveErrors=false){
       }
     }else if(m.role==='assistant'){
       if(m.content) chatAppend(mdLite(m.content),'chat-bot chat-md');
-      (m.tool_calls||[]).forEach(c=>{const r=results[c.id];
-        chatAppend(chatToolHtml(c.name,c.arguments,r?r.content:undefined,r?!chatToolFailed(r.content):false),'chat-bot');});
+      (m.tool_calls||[]).forEach(c=>chatAppend(toolHtml(c),'chat-bot'));
     }
   });
   (pending||[]).forEach(ev=>chatConfirmCard(ev,version));
@@ -7894,10 +7942,10 @@ function chatLocalError(message,turn){
   turn.appendChild(error);
   const log=$('#chat-log'); if(log) log.scrollTop=log.scrollHeight;
 }
-async function chatSend(url,payload,version,turn){
+async function chatSend(url,payload,version,turn,card){
   if(CHAT_BUSY) return;
   chatSync(true,'assistant',version);
-  let bot=null, tools={};
+  let bot=null, tools=new Map();
   const textNode=()=>{if(!bot) bot=chatAppend('','chat-bot'); return bot;};
   try{
     const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -7913,11 +7961,12 @@ async function chatSend(url,payload,version,turn){
         let ev; try{ev=JSON.parse(line);}catch(_){continue;}
         if(ev.type==='turn'&&turn&&typeof ev.id==='string') turn.dataset.turnId=ev.id;
         else if(ev.type==='text'){const n=textNode(); n.classList.add('chat-md'); n.dataset.raw=(n.dataset.raw||'')+ev.delta; n.innerHTML=mdLite(n.dataset.raw);}
-        else if(ev.type==='tool_call'){bot=null; tools[ev.id]=chatAppend(chatToolHtml(ev.name,ev.arguments),'chat-bot');}
-        else if(ev.type==='tool_result'){const n=tools[ev.id]; if(n) n.innerHTML=chatToolHtml(ev.name,(JSON.parse(n.querySelector('pre').textContent||'{}')),ev.result,ev.ok);}
+        else if(ev.type==='tool_call'||ev.type==='tool_result'){
+          bot=null; chatToolEvent(ev,tools,html=>chatAppend(html,'chat-bot'));
+        }
         else if(ev.type==='confirm'){bot=null; chatConfirmCard(ev,version);}
         else if(ev.type==='notice'){chatAppend(`<span class="help">${esc(ev.message)}</span>`,'chat-bot');}
-        else if(ev.type==='error'){bot=null; chatLocalError(ev.message,turn);}
+        else if(ev.type==='error'){bot=null; chatBusyCard(ev,tools,card); chatLocalError(ev.message,turn);}
       }
       const log=$('#chat-log'); if(log) log.scrollTop=log.scrollHeight;
     }
@@ -7950,8 +7999,7 @@ RENDER.assistant=async()=>{
   $('#page').innerHTML=`
   <style>#chat-log{max-height:60vh;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:4px}
   .chat-msg{max-width:92%;white-space:pre-wrap;line-height:1.45}.chat-md{white-space:normal}.chat-md p{margin:0 0 8px}.chat-md ul,.chat-md ol{margin:4px 0 8px 18px}.chat-md .pd-table{font-size:13px}.chat-user{align-self:flex-end;background:var(--bg);padding:8px 12px;border-radius:10px}
-  .chat-bot{align-self:flex-start}.chat-pre{white-space:pre-wrap;max-height:240px;overflow:auto;font-size:12px;margin:4px 0}
-  .chat-tool summary{cursor:pointer}</style>
+  .chat-bot{align-self:flex-start}</style>
   <details class="card" ${cfg.enabled&&cfg.model?'':'open'}><summary><b>Provider settings</b> <span class="pill">${cfg.enabled?'enabled':'disabled'}</span></summary>
     <p class="help">Talk to your own model: a local Ollama, any OpenAI-compatible endpoint (LiteLLM, LM Studio, vLLM, OpenRouter…), or Anthropic. Actions that change your library always ask you to confirm here first.</p>
     <label class="check"><input id="chat-enabled" type="checkbox"${cfg.enabled?' checked':''}> Enable the chat agent</label>
@@ -8016,8 +8064,8 @@ RENDER.assistant=async()=>{
     }catch(err){if(chatCurrent(version)) say(err.message);}
     finally{chatSync(false,'clear',version);}
   };
-  const submit=()=>{const box=$('#chat-input'); const text=box.value.trim(); if(!text||CHAT_BUSY) return;
-    box.value=''; const turn=chatAppend(esc(text),'chat-user');
+  const submit=()=>{const box=$('#chat-input'); const text=box.value; if(!text.trim()||CHAT_BUSY) return;
+    box.value=''; const turn=chatAppend(esc(text.trim()),'chat-user');
     chatSend('/api/v1/chat',{message:text,track_turn:true},version,turn);};
   $('#chat-send').onclick=submit;
   $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit();}};
@@ -18764,6 +18812,11 @@ details.adv[open]>summary::before{content:'▾'}
 .cd-msg.bot{align-self:flex-start;background:var(--bg);border:1px solid var(--line-soft);color:var(--fg)}
 .cd-msg.bot.md{white-space:normal}
 .cd-msg.bot.md p{margin:0 0 6px}
+.chat-tool summary{cursor:pointer}
+.chat-pre{white-space:pre-wrap;max-height:240px;overflow:auto;font-size:12px;margin:4px 0}
+.chat-releases{margin:4px 0;padding-left:1.7em;white-space:normal;overflow-wrap:anywhere}
+.chat-releases li{padding:4px 0;border-bottom:1px solid var(--line-soft)}
+.chat-releases code{font-weight:650;color:var(--accent)}
 .cd-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 @media(max-width:700px){
   #chat-dock-fab-wrap{right:14px;bottom:max(76px,calc(env(safe-area-inset-bottom) + 64px))}
@@ -19091,7 +19144,7 @@ JS += r"""
         const answer=approve=>{
           if(CHAT_BUSY||loading) return;
           box.querySelectorAll('button').forEach(b=>b.disabled=true);
-          streamChat('/api/v1/chat/confirm',{id:ev.id,approve});
+          streamChat('/api/v1/chat/confirm',{id:ev.id,approve},box);
         };
         box.querySelector('[data-cdok]').onclick=()=>answer(true);
         box.querySelector('[data-cdno]').onclick=()=>answer(false);
@@ -19123,9 +19176,13 @@ JS += r"""
           const msgs=hist.messages||[];
           if(!msgs.length){renderWelcome(!!hist.enabled);return;}
           body.innerHTML='';
+          const toolHtml=chatHistoryTools(msgs);
           msgs.forEach(m=>{
             if(m.role==='user') addMsg(esc(m.content),'user');
-            else if(m.role==='assistant'&&m.content) addMsg(mdLite(m.content),'bot md');
+            else if(m.role==='assistant'){
+              if(m.content) addMsg(mdLite(m.content),'bot md');
+              (m.tool_calls||[]).forEach(c=>addMsg(toolHtml(c),'bot'));
+            }
           });
           (hist.pending||[]).forEach(addConfirm);
         }catch(_){renderWelcome(false);}
@@ -19134,10 +19191,10 @@ JS += r"""
           if(!CHAT_BUSY&&revision!==CHAT_REVISION&&!dock.hidden) loadDock();
         }
       };
-      const streamChat=async(url,payload)=>{
+      const streamChat=async(url,payload,card)=>{
         if(CHAT_BUSY||loading) return;
         chatSync(true,'dock');
-        let bot=null;
+        let bot=null, tools=new Map();
         const botNode=()=>{if(!bot) bot=addMsg('','bot md'); return bot;};
         try{
           const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -19150,9 +19207,11 @@ JS += r"""
               const line=buf.slice(0,nl).trim(); buf=buf.slice(nl+1); if(!line) continue;
               let ev; try{ev=JSON.parse(line);}catch(_){continue;}
               if(ev.type==='text'){const n=botNode(); n.dataset.raw=(n.dataset.raw||'')+ev.delta; n.innerHTML=mdLite(n.dataset.raw);}
-              else if(ev.type==='tool_call'){bot=null; addMsg('<code>'+esc(ev.name)+'</code> <span class="help">running…</span>','bot');}
+              else if(ev.type==='tool_call'||ev.type==='tool_result'){
+                bot=null; chatToolEvent(ev,tools,html=>addMsg(html,'bot'));
+              }
               else if(ev.type==='confirm'){bot=null; addConfirm(ev);}
-              else if(ev.type==='error'){bot=null; addMsg('<span style="color:var(--bad)">'+esc(ev.message)+'</span>','bot');}
+              else if(ev.type==='error'){bot=null; chatBusyCard(ev,tools,card); addMsg('<span style="color:var(--bad)">'+esc(ev.message)+'</span>','bot');}
             }
             body.scrollTop=body.scrollHeight;
           }
@@ -19160,10 +19219,10 @@ JS += r"""
         finally{chatSync(false,'dock');}
       };
       const submitDock=()=>{
-        const text=(input.value||'').trim();
-        if(!text||CHAT_BUSY||loading) return;
+        const text=input.value;
+        if(!text.trim()||CHAT_BUSY||loading) return;
         input.value='';
-        addMsg(esc(text),'user');
+        addMsg(esc(text.trim()),'user');
         streamChat('/api/v1/chat',{message:text});
       };
       window.addEventListener('romarr:chat-sync',e=>{

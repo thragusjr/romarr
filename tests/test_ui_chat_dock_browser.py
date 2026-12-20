@@ -1,7 +1,12 @@
 """Browser proof for both entry points to the shared assistant conversation."""
 import json
 
-from romarr import ui
+import pytest
+
+from romarr import chat_agent, ui
+from test_chat_agent import (BUNDLE, KEY, QUEST, FakeProvider, configure, http, ollama_text,  # noqa: F401
+                             ollama_tool, provider, service)
+from test_parallel_search import european_packs, example_quest_rows
 
 
 def test_assistant_dock_click_drag_and_shared_history(managed_chromium):
@@ -201,3 +206,115 @@ def test_assistant_dock_click_drag_and_shared_history(managed_chromium):
         stale.fulfill(json={"enabled": True, "messages": [], "pending": []})
     page.locator("#chat-clear").click()
     pw.expect(page.locator("#chat-log")).not_to_contain_text("Test provider unavailable")
+
+
+@pytest.mark.parametrize("surface", ["chat", "cd"], ids=["Hub", "dock"])
+def test_retained_search_and_confirmation_in_running_app(managed_chromium, service, http, provider, surface):
+    """Drive both surfaces against the running chat routes and a loopback provider."""
+    pw, browser = managed_chromium
+    configure(service, provider)
+    service.rows = example_quest_rows()
+    page = browser.new_page(service_workers="block")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    def isolate(route):
+        """Only the local page and real chat API leave the browser."""
+        url = route.request.url
+        if not url.startswith(http + "/"):
+            return route.abort()
+        path = url[len(http):]
+        if path == "/" or path.startswith("/api/v1/chat"):
+            return route.continue_(headers={**route.request.headers, "X-Api-Key": KEY})
+        if path == "/api/platforms":
+            return route.fulfill(json=[])
+        if path.startswith("/api/v1/game?"):
+            return route.fulfill(json={"items": [], "total": 0, "platforms": []})
+        return route.fulfill(json={})
+
+    page.route("**/*", isolate)
+    log = page.locator("#chat-log" if surface == "chat" else "#cd-body")
+    send = page.locator(f"#{surface}-send")
+    lists = log.locator("ol.chat-releases")
+    confirm = log.get_by_role("button", name="Confirm", exact=True).last
+    cancel = log.get_by_role("button", name="Cancel", exact=True).last
+
+    def open_chat():
+        """Navigate back to the same shared transcript, including any pending preview."""
+        page.goto(http + ("/#assistant" if surface == "chat" else "/#library"))
+        if surface == "cd":
+            page.locator("#chat-dock-fab").click()
+        pw.expect(send).to_be_enabled()
+
+    def turn(message, name=None, **args):
+        """Script only the model's proposal, leaving all evidence to the server."""
+        if name:
+            FakeProvider.script["/api/chat"] = [ollama_tool(name, args), ollama_text("Done")]
+        page.locator(f"#{surface}-input").fill(message)
+        with page.expect_event("requestfinished", lambda r: r.url == http + "/api/v1/chat"):
+            send.click()
+        pw.expect(send).to_be_enabled()
+        return chat_agent._conversation(service, chat_agent.user_key("owner")).active
+
+    open_chat()
+    first = turn("Find releases", "search_releases", **QUEST)
+    pw.expect(lists.last.locator("li")).to_have_count(10)
+    pw.expect(lists.last).not_to_contain_text("Update v16")
+    detail = log.locator(".chat-tool").last
+    detail.locator("summary").click()
+    assert json.loads(detail.locator("pre").last.text_content())["found"] == 40
+    detail.locator("summary").click()
+    match = turn("Only the USA bundles", "refine_releases", search_id=first.search_id, **BUNDLE)
+    pw.expect(lists.last.locator("li")).to_have_count(1)
+    pw.expect(lists.last).to_contain_text("r27 Example Quest (USA) WiiU + Update v16")
+    assert match.displayed == ("r27",) and len(service.terms) == 2
+    turn("Show more", "refine_releases", search_id=first.search_id, parts=[], region="any", limit=25)
+    full = json.loads(log.locator(".chat-tool").last.locator("pre").last.text_content())
+    assert full["coverage"] and full["truncated"] and full["shown"] == lists.last.locator("li").count()
+    assert len(service.terms) == 2
+    service.rows = european_packs()
+    before = len(FakeProvider.seen)
+    untouched = turn(" /refresh ")
+    assert untouched.search_id == first.search_id and len(service.terms) == 2
+    pw.expect(log).to_contain_text("without surrounding whitespace")
+    fresh = turn("/refresh")
+    assert fresh.search_id != first.search_id and len(service.terms) == 4 and len(FakeProvider.seen) == before
+    pw.expect(lists.last).to_have_attribute("data-view-id", fresh.view_id)
+    pw.expect(lists.last.locator("li").nth(1)).to_contain_text("r02 Example Quest USA WiiU-GROUP")
+    turn("The second one", "grab_release", search_id=fresh.search_id, view_id=fresh.view_id, ordinal=2)
+    pw.expect(confirm).to_be_enabled()
+    preview = chat_agent.view_history(service, "owner")["pending"][0]["summary"]
+    assert "r02" in preview and "17,179,869,184 bytes" in preview
+    pw.expect(log).to_contain_text(preview)
+    page.reload()
+    if surface == "cd":
+        page.locator("#chat-dock-fab").click()
+    pw.expect(log).to_contain_text(preview)
+    pw.expect(lists).to_have_count(4)
+    pw.expect(lists.last).to_have_attribute("data-view-id", fresh.view_id)
+    holding = chat_agent.confirm(service, "owner", "expired", True)
+    assert next(holding)["type"] == "error"
+    try:
+        confirm.click()
+        pw.expect(log).to_contain_text("A reply is already running")
+        pw.expect(confirm).to_be_enabled()
+        pw.expect(cancel).to_be_enabled()
+    finally:
+        holding.close()
+    cancel.click()
+    pw.expect(log).to_contain_text("Cancelled. Nothing submitted.")
+    assert not service.calls and not chat_agent.view_history(service, "owner")["pending"]
+    turn("Only USA bundles", "refine_releases", search_id=fresh.search_id, **BUNDLE)
+    pw.expect(log).to_contain_text("0 eligible · 0 matches · 5 retained · partial evidence")
+    assert len(service.terms) == 4
+    service.prowlarr.search = lambda term: None
+    before = len(FakeProvider.seen)
+    turn("/refresh")
+    pw.expect(log).to_contain_text("Refresh failed. Earlier results are read-only.")
+    assert len(FakeProvider.seen) == before and not service.calls and not errors
+    if surface == "cd":
+        page.locator("#cd-full").click()
+    page.locator("#chat-clear").click()
+    pw.expect(page.locator("#chat-log .chat-releases")).to_have_count(0)
+    assert not chat_agent._conversation(service, chat_agent.user_key("owner")).active
+    page.close()
