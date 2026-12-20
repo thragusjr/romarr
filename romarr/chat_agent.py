@@ -358,7 +358,7 @@ def _retrieve(service, state, game, platform, filters, limit, *, refresh=False, 
 
 
 def _search_releases(service, args: Query, user):
-    """Reuse a full title and resolved platform, even if the model added qualifiers."""
+    """Share the active search and its current view across matching queries."""
     state = _conversation(service, user)
     active = state.active
     platform = resolve(args.platform) if args.platform else None
@@ -1053,14 +1053,14 @@ def tools() -> list[dict]:
               {"kind": _OPT, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}),
         _tool("list_devices", "List supported handhelds, frontends, and companion apps for syncing games.", _list_devices),
         _tool("system_updates", "Check running ROMarr version, update channel, and whether an update is available.", _system_updates),
-        _tool("search_releases", "Search by game title and platform. Repeats keep the existing list. "
-              "Use refine_releases to change region, parts or limit.", _search_releases, input_type=SearchInput),
+        _tool("search_releases", "Search by full game title. Supply platform separately. Repeats keep the list. "
+              "Use refine_releases for region, parts or limit.", _search_releases, input_type=SearchInput),
         _tool("refine_releases", "Filter retained releases or change the list limit locally. Omitted filters persist. Use any to "
               "clear region, [] for default parts. all_in_one (default) requires one release with all parts.",
               _refine_releases, input_type=RefineInput),
         _tool("explain_release", "Explain the evidence and current scorer reasons for one label.",
               _explain_release, input_type=ExplainInput),
-        _tool("explain_search", "Explain the automatic pick and refusals, reusing the same search.",
+        _tool("explain_search", "Explain the automatic pick and refusals. Repeat the returned game title to reuse the list.",
               _search_releases, input_type=Query),
         _tool("wanted_list", "Read the Wanted list and the Wishlist (view: all, wanted or wishlist).", _wanted,
               {**page, "view": {"type": "string", "enum": ["all", "wanted", "wishlist"]}}),

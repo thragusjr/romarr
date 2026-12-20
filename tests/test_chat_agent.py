@@ -889,19 +889,52 @@ def test_no_refinement_without_search_permission(service, provider):
 
 
 def test_scope_changes_and_unresolved_platform(service):
-    """Only complete markers on the original full title can reuse the active scope."""
+    """Explicit release qualifiers preserve the view and unresolved platforms leave it intact."""
     data = release_call(service, "search_releases", QUEST)
-    for suffix in (" (U) base game Nintendo Wii U", " United States ADD-ON", " title update Wii.U"):
+    for suffix in (" (U) base game Nintendo Wii U", " United States ADD-ON WiiU", " title update Wii.U",
+                   " Update", " Update USA WiiU", " USA Update DLC WiiU", " DLC", " Base Game",
+                   " (World)", " [U]", " Update (World)", " Update (USA) WiiU", " (USA) (Europe)", " (EU)"):
         same = release_call(service, "explain_search", {"game": "Example Quest" + suffix})
-        assert same["search_id"] == data["search_id"]
+        assert same["reused"] and same["search_id"] == data["search_id"] and same["view_id"] == data["view_id"]
     invalid = release_call(service, "search_releases", dict(QUEST, platform="unresolved"))
     assert invalid["status"] == "invalid" and len(service.terms) == 2
     assert chat_agent._conversation(service, "u").active.search_id == data["search_id"]
-    for title in ("Example Quest II", "Example Quest Origins", "Example Quest Deluxe Edition", "Example Quest U"):
-        original = release_call(service, "search_releases", QUEST, title)
-        current = release_call(service, "search_releases", {"game": title, "platform": "wiiu"}, title)
-        assert current["search_id"] != original["search_id"] and current["game"] == title
-    assert len(service.terms) == 18
+
+
+@pytest.mark.parametrize("tool", ["search_releases", "explain_search"])
+@pytest.mark.parametrize("game, proposed, platform", [
+    ("Example Quest", "Example Quest II", "wiiu"),
+    ("Example Quest", "Example Quest Origins", "wiiu"),
+    ("Example Quest", "Example Quest Deluxe Edition", "wiiu"),
+    ("Example Quest", "Example Quest U", "wiiu"),
+    ("Monster Hunter", "Monster Hunter World", "ps4"),
+    ("Monster Hunter", "Monster Hunter World Update", "ps4"),
+    ("Captain", "Captain America", "snes"),
+    ("Daytona", "Daytona USA", "saturn"),
+    ("Ticket to Ride", "Ticket to Ride Europe", "win"),
+    ("Ticket to Ride", "Ticket to Ride Europe Update", "win"),
+    ("Mario Kart", "Mario Kart DS (USA)", "nds"),
+    ("Super Smash Bros", "Super Smash Bros Wii U Update", "wiiu"),
+    ("Super Mario", "Super Mario World", ""),
+    ("Pumpkin", "Pumpkin Patch", "win"),
+    ("Pumpkin", "Pumpkin Patch (USA)", "win"),
+    ("Age of Empires II", "Age of Empires II (DE)", "win"),
+    ("Example Quest", "Example Quest Update Switch (USA) 2", "switch-2"),
+    ("Example Quest", "Example Quest Base (USA) Game", "wiiu"),
+    ("Example Quest", "Example Quest Update 追加 WiiU", "wiiu"),
+    ("Example Quest", "Example Quest United States ADD-ON", "wiiu"),
+    ("Example Quest", "Quest USA Update DLC WiiU", "wiiu"),
+])
+def test_title_words_start_a_new_search_and_expire_old_choices(service, tool, game, proposed, platform):
+    """A title extension can look like a release tag. Both tools must change scope."""
+    first = release_call(service, "search_releases", dict(game=game, platform=platform))
+    service.terms.clear()
+    other = release_call(service, tool, dict(game=proposed, platform=platform))
+    assert other["game"] == proposed and other["search_id"] != first["search_id"]
+    assert proposed in service.terms and len(service.terms) == (2 if platform else 1)
+    old = dict(search_id=first["search_id"], view_id=first["view_id"], ordinal=1)
+    assert release_call(service, "grab_release", old)["status"] == "expired"
+    assert not service.calls
 
 
 def test_selection_uses_original_observations_even_after_reordering(service):

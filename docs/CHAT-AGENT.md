@@ -57,7 +57,9 @@ For example, search for a game on Wii U, then ask “Which USA releases include 
 
 **Evidence limits.** Titles, source metadata and package IDs are clues. ROMarr has not inspected the files. A base game may be inferred from the absence of markers. Ambiguous regions, conflicting claims, capped or omitted results and failed sources limit what a zero count means. Prowlarr can return results without reporting which indexers answered. Expand the tool details for query coverage, observation time, exact sizes where known and the counts omitted from the list.
 
-**Repeated titles.** ROMarr reuses the active search when the title repeats, even with added region, package or platform markers. An omitted platform keeps the current one. Check the title beside “Reusing” if a marker such as “World” is part of a different game's name. Clearing the conversation lets you start with that full title.
+**Repeated titles.** Use the full game name and ask for filters separately. Repeating a title keeps the current platform unless you specify a different one. Adding a country, platform or other title word can change the game. Asking for *Daytona USA* after *Daytona*, *Mario Kart DS* after *Mario Kart* or *Monster Hunter World* after *Monster Hunter* starts a new search.
+
+Explicit region tags such as `(USA)` or `[U]` keep the current list and filters. On Wii U, appending `Update` or `USA Update WiiU` to the full title also keeps the list. Check the title beside “Reusing” if these words could belong to the game. For example, search for *Daytona USA* on PS3 first, then ask for updates.
 
 **Freshness.** Send exactly `/refresh` in either web chat to query the sources again with the same filters, without calling the model. A successful refresh replaces the old labels and list, even if every result is refused. If a required query fails, is skipped or has an unknown outcome, the old evidence stays visible and becomes read-only. Try `/refresh` again to get a fresh list. A successful search for a different game or platform, clearing the conversation or restarting ROMarr invalidates previous selections. Saved history alone cannot restore them.
 

@@ -8,13 +8,13 @@ import secrets
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from .game_packages import (PACKAGE_PLATFORMS, PARTS, PackageEvidence, _DLC_WORDS,
-                            _UPDATE_WORDS, normalise_parts, package_evidence)
+from .game_packages import (DLC, PACKAGE_PLATFORMS, PARTS, UPDATE, PackageEvidence,
+                            _DLC_WORDS, _UPDATE_WORDS, normalise_parts, package_evidence)
 from .indexers import QueryOutcome
-from .platforms import Platform
+from .platforms import Platform, resolve
 from .selection import (RegionEvidence, Release, ScoredCandidate, _LANGUAGE_CODES,
-                        _TOKEN_TO_REGIONS, best_scored, collection_content_refusal,
-                        infer_platform, region_evidence)
+                        _SCENE_REGIONS, _TAG_RE, _TOKEN_TO_REGIONS, _normalise_marker, best_scored,
+                        collection_content_refusal, infer_platform, region_evidence)
 from .store import now_iso
 from .support_bundle import scrub_text
 
@@ -23,6 +23,9 @@ PATHLIKE = re.compile(r"""(?:^|[\s:=("'\[])(?:/[^\s/]|[A-Za-z]:[\\/]|\\\\[^\s\\]
 _RELATIVE_PATH = re.compile(r"(?<![\w./\\-])(?:[~\w.-]+[/\\]+)+[\w.-]+")
 _VERSION = re.compile(r"(?<![a-z0-9])(?:v(?:er(?:sion)?)?[ ._-]?\d+(?:\.\d+)*[a-z]?|\d+\.\d+(?:\.\d+)*)(?![a-z0-9])", re.I)
 _QUALIFIER = re.compile(r"(?<![a-z0-9])(?:fix|readnfo|nfofix|dirfix|proper|repack|rerip)(?![a-z0-9])", re.I)
+_PART_NAMES = {UPDATE, DLC, "base game"}
+_PACKAGE_WORDS = {_normalise_marker(m) for m in (*_UPDATE_WORDS, *_DLC_WORDS, *_PART_NAMES)}
+_RETRY_PHRASES = _PACKAGE_WORDS | {_normalise_marker(m) for m in _SCENE_REGIONS}
 
 
 def safe_text(value: str, *, game: str = "") -> str:
@@ -76,7 +79,7 @@ def coverage(outcomes: tuple[QueryOutcome, ...]) -> list[dict]:
 
 
 def same_title(game: str, proposed: str, platform: Platform | None) -> bool:
-    """Allow only complete trailing qualifiers on the entire original game title."""
+    """Reuse the full game title with explicit region tags or a package follow-up."""
     original = " ".join(game.casefold().split())
     query = " ".join(proposed.casefold().split())
     if not original or not query:
@@ -85,25 +88,39 @@ def same_title(game: str, proposed: str, platform: Platform | None) -> bool:
         return True
     if not query.startswith(original + " "):
         return False
-    markers = {m for m in _TOKEN_TO_REGIONS if len(m) > 1}
-    markers.update((*_UPDATE_WORDS, *_DLC_WORDS, "base game"))
-    if platform:
-        markers.update(name.casefold() for name in (platform.slug, platform.name, *platform.aliases))
-    suffix = query[len(original):].strip()
-    # A single-letter code such as U is a region only when explicitly tagged.
-    tokens = re.findall(r"[\[(][a-z][\])]|[^\W_]+", suffix)
-    if not tokens:
-        return False
-    phrases = {tuple(re.findall(r"[^\W_]+", m)) for m in markers}
-    while tokens:
-        if len(tokens[0]) == 3 and tokens[0][0] in "([" and tokens[0][1] in _TOKEN_TO_REGIONS:
-            tokens.pop(0)
+
+    # A tag separates phrases. "Switch (USA) 2" cannot supply the alias "Switch 2".
+    chunks = []
+    start = len(original)
+    for tag in _TAG_RE.finditer(query, start):
+        code = tag[1].strip()
+        # Compact language codes can name editions, as in Age of Empires II (DE).
+        if code in _LANGUAGE_CODES and code not in _SCENE_REGIONS:
             continue
-        length = max((len(p) for p in phrases if tuple(tokens[:len(p)]) == p), default=0)
-        if not length:
-            return False
-        del tokens[:length]
-    return True
+        if region_evidence(tag[0]).basis == "tag":
+            chunks.append(query[start:tag.start()])
+            start = tag.end()
+    chunks.append(query[start:])
+    chunks = [chunk for chunk in chunks if chunk.strip()]
+    if not chunks:
+        return True
+    # Marker normalization drops non-ASCII words. They can be part of a different title.
+    if not platform or platform.slug not in PACKAGE_PLATFORMS or not query[len(original):].isascii():
+        return False
+
+    # A country or platform can complete the game's name (Daytona USA, Mario Kart DS).
+    # Bare regions and package aliases need a retry ending in the active platform.
+    seen = set()
+    for i, chunk in enumerate(chunks):
+        words = _normalise_marker(chunk)
+        while words:
+            phrase = max((p for p in _RETRY_PHRASES if words == p or words.startswith(p + " ")),
+                         key=len, default=None)
+            if not phrase:
+                return i == len(chunks) - 1 and bool(seen & _PACKAGE_WORDS) and resolve(words) == platform
+            seen.add(phrase)
+            words = words[len(phrase):].lstrip()
+    return bool(seen) and seen <= _PART_NAMES
 
 
 @dataclass(frozen=True)
